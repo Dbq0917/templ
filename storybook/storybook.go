@@ -41,6 +41,14 @@ type Storybook struct {
 	Server             http.Server
 	Log                *slog.Logger
 	AdditionalPrefixJS string
+	// Presets stores named argument sets per component. The same store backs
+	// the preset management endpoints and the preset-aware preview path. When
+	// New is used without WithPresetStore/WithPresetDir, a file-backed store
+	// under <Path>/presets is installed.
+	Presets PresetStore
+	// schemas holds the declared arguments for each registered component and
+	// is used to validate query and preset parameters before rendering.
+	schemas map[string]*ParamSchema
 }
 
 type StorybookConfig func(*Storybook)
@@ -79,6 +87,7 @@ func New(conf ...StorybookConfig) *Storybook {
 		Handlers: map[string]http.Handler{},
 		Log:      logger,
 	}
+	sh.schemas = map[string]*ParamSchema{}
 	sh.Server = http.Server{
 		Handler: sh,
 		Addr:    ":60606",
@@ -89,6 +98,9 @@ func New(conf ...StorybookConfig) *Storybook {
 
 	// Depends on the correct Path, so must be set after additional config
 	sh.StaticHandler = http.FileServer(http.Dir(path.Join(sh.Path, "storybook-static")))
+	if sh.Presets == nil {
+		sh.Presets = NewFilePresetStore(filepath.Join(sh.Path, "presets"))
+	}
 
 	return sh
 }
@@ -99,6 +111,10 @@ func (sh *Storybook) AddComponent(name string, componentConstructor any, args ..
 	sh.Config[name] = c
 	h := NewHandler(name, componentConstructor, args...)
 	sh.Handlers[name] = h
+	if sh.schemas == nil {
+		sh.schemas = map[string]*ParamSchema{}
+	}
+	sh.schemas[name] = NewParamSchema(args)
 	return c
 }
 
@@ -142,6 +158,10 @@ func (sh *Storybook) Build(ctx context.Context) (err error) {
 
 func (sh *Storybook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sbh := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if routeHasPrefix(r.URL.Path, sh.PresetPrefix()) {
+			sh.presetsHandler(w, r)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, path.Join(sh.RoutePrefix, "/storybook_preview/")) {
 			sh.previewHandler(w, r)
 			return
@@ -192,7 +212,7 @@ func (sh *Storybook) previewHandler(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	h.ServeHTTP(w, r)
+	sh.dispatchPreview(w, r, name, h)
 }
 
 func keysOfMap[K comparable, V any](handler map[K]V) (keys []K) {
@@ -280,9 +300,25 @@ var previewJS = `
 // Customise fetch so that it uses a relative URL.
 const fetchStoryHtml = async (url, path, params, context) => {
   const qs = new URLSearchParams(params);
+  const presetName = templPresetState.selection[path];
+  if (presetName) {
+    qs.set("preset", presetName);
+  }
+  if (typeof window !== "undefined" && typeof window.__templPresetObserve === "function") {
+    try { window.__templPresetObserve(path, params || {}); } catch (err) {}
+  }
   const response = await fetch("/storybook_preview/" + path + "?" + qs.toString());
   return response.text();
 };
+
+// templPresetState holds the per-component preset selected in this tab. The
+// selection is kept in localStorage so a refresh restores it; the parameter
+// sets themselves live in the server-side file store.
+const templPresetState = { selection: {}, component: null, args: {} };
+try {
+  const restored = JSON.parse(window.localStorage.getItem("templ-storybook-preset-selection-v1") || "{}");
+  Object.keys(restored).forEach(function (key) { templPresetState.selection[key] = restored[key]; });
+} catch (err) {}
 
 export const parameters = {
   server: {
@@ -290,6 +326,184 @@ export const parameters = {
     fetchStoryHtml,
   },
 };
+
+// Preset panel: saves the currently tuned controls as a versioned server-side
+// preset, switches presets with one atomic preview request, and surfaces
+// revision conflicts instead of overwriting another tab's save.
+(function () {
+  if (typeof window === "undefined" || typeof document === "undefined") return;
+  if (window.__templPresetPanelInstalled) return;
+  window.__templPresetPanelInstalled = true;
+
+  function api(method, url, body) {
+    return fetch(url, {
+      method: method,
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        return { ok: res.ok, status: res.status, data: data };
+      });
+    });
+  }
+
+  function persistSelection() {
+    try {
+      window.localStorage.setItem("templ-storybook-preset-selection-v1", JSON.stringify(templPresetState.selection));
+    } catch (err) {}
+  }
+
+  function initPanel() {
+    var panel = document.createElement("div");
+    panel.setAttribute("data-templ-preset-panel", "");
+    panel.style.cssText = "position:fixed;right:12px;bottom:12px;z-index:99999;width:260px;padding:10px 12px;background:#ffffff;color:#111827;border:1px solid #d1d5db;border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,0.18);font:12px/1.5 system-ui,sans-serif;";
+
+    var title = document.createElement("div");
+    title.textContent = "Component presets";
+    title.style.cssText = "font-weight:600;margin-bottom:6px;";
+    panel.appendChild(title);
+
+    var select = document.createElement("select");
+    select.style.cssText = "width:100%;box-sizing:border-box;padding:4px;margin-bottom:8px;";
+    var defaultOption = document.createElement("option");
+    defaultOption.value = "";
+    defaultOption.textContent = "Current controls";
+    select.appendChild(defaultOption);
+    panel.appendChild(select);
+
+    var row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:6px;";
+    var saveBtn = document.createElement("button");
+    saveBtn.textContent = "Save";
+    saveBtn.style.cssText = "flex:1;padding:4px 8px;cursor:pointer;";
+    var deleteBtn = document.createElement("button");
+    deleteBtn.textContent = "Delete";
+    deleteBtn.style.cssText = "flex:1;padding:4px 8px;cursor:pointer;";
+    var refreshBtn = document.createElement("button");
+    refreshBtn.textContent = "Refresh";
+    refreshBtn.style.cssText = "padding:4px 8px;cursor:pointer;";
+    row.appendChild(saveBtn);
+    row.appendChild(deleteBtn);
+    row.appendChild(refreshBtn);
+    panel.appendChild(row);
+
+    var statusLine = document.createElement("div");
+    statusLine.style.cssText = "margin-top:6px;color:#6b7280;min-height:16px;word-break:break-word;";
+    panel.appendChild(statusLine);
+
+    document.body.appendChild(panel);
+
+    function setStatus(text, isError) {
+      statusLine.textContent = text || "";
+      statusLine.style.color = isError ? "#b91c1c" : "#047857";
+    }
+
+    function selectedRevision() {
+      var option = select.options[select.selectedIndex];
+      var rev = option ? option.getAttribute("data-revision") : null;
+      return rev ? parseInt(rev, 10) : null;
+    }
+
+    function refresh(component, keepSelection) {
+      if (!component) return;
+      api("GET", "/storybook_presets/" + encodeURIComponent(component)).then(function (result) {
+        if (!result.ok) { setStatus("Failed to load presets: " + (result.data && result.data.error ? result.data.error : result.status), true); return; }
+        var presets = (result.data && result.data.presets) || [];
+        var previous = keepSelection ? select.value : (templPresetState.selection[component] || "");
+        select.innerHTML = "";
+        select.appendChild(defaultOption.cloneNode(true));
+        presets.forEach(function (preset) {
+          var option = document.createElement("option");
+          option.value = preset.name;
+          option.textContent = preset.name + " (r" + preset.revision + ")";
+          option.setAttribute("data-revision", String(preset.revision));
+          select.appendChild(option);
+        });
+        select.value = previous;
+        if (select.value !== previous) select.value = "";
+      }).catch(function (err) { setStatus("Failed to load presets: " + err, true); });
+    }
+
+    window.__templPresetObserve = function (path, args) {
+      templPresetState.component = path;
+      templPresetState.args = args || {};
+      if (panel.getAttribute("data-component") !== path) {
+        panel.setAttribute("data-component", path);
+        refresh(path, false);
+      }
+    };
+
+    select.addEventListener("change", function () {
+      var component = panel.getAttribute("data-component");
+      if (!component) return;
+      if (select.value) {
+        templPresetState.selection[component] = select.value;
+      } else {
+        delete templPresetState.selection[component];
+      }
+      persistSelection();
+      window.location.reload();
+    });
+
+    refreshBtn.addEventListener("click", function () {
+      refresh(panel.getAttribute("data-component"), true);
+    });
+
+    saveBtn.addEventListener("click", function () {
+      var component = panel.getAttribute("data-component");
+      if (!component) { setStatus("Wait for a component preview first.", true); return; }
+      var name = window.prompt("Save current parameters as preset:", select.value || "");
+      if (!name) return;
+      var expected = select.value === name ? selectedRevision() : null;
+      var body = { name: name, args: templPresetState.args || {} };
+      if (expected != null) body.expectedRevision = expected;
+      saveBtn.disabled = true;
+      api("PUT", "/storybook_presets/" + encodeURIComponent(component) + "/" + encodeURIComponent(name), body).then(function (result) {
+        saveBtn.disabled = false;
+        if (result.status === 409) {
+          var current = result.data && result.data.current;
+          var detail = current ? " (r" + current.revision + (current.name ? " of " + current.name : "") + ")" : "";
+          setStatus("Conflict: another tab saved a newer revision" + detail + ". Refresh and merge your changes.", true);
+          refresh(component, true);
+          return;
+        }
+        if (!result.ok) { setStatus("Save failed: " + (result.data && result.data.error ? result.data.error : result.status), true); return; }
+        templPresetState.selection[component] = name;
+        persistSelection();
+        setStatus("Saved preset \"" + name + "\" (r" + (result.data.revision || 1) + ").");
+        refresh(component, false);
+        select.value = name;
+      }).catch(function (err) {
+        saveBtn.disabled = false;
+        setStatus("Save failed: " + err, true);
+      });
+    });
+
+    deleteBtn.addEventListener("click", function () {
+      var component = panel.getAttribute("data-component");
+      var name = select.value;
+      if (!component || !name) { setStatus("Select a preset to delete.", true); return; }
+      if (!window.confirm("Delete preset \"" + name + "\" for " + component + "?")) return;
+      var revision = selectedRevision();
+      var url = "/storybook_presets/" + encodeURIComponent(component) + "/" + encodeURIComponent(name);
+      if (revision != null) url += "?expectedRevision=" + revision;
+      api("DELETE", url).then(function (result) {
+        if (result.status === 409) { setStatus("Conflict: the preset changed in another tab. Refresh and try again.", true); refresh(component, true); return; }
+        if (!result.ok && result.status !== 204) { setStatus("Delete failed: " + (result.data && result.data.error ? result.data.error : result.status), true); return; }
+        delete templPresetState.selection[component];
+        persistSelection();
+        setStatus("Deleted preset \"" + name + "\".");
+        refresh(component, false);
+      }).catch(function (err) { setStatus("Delete failed: " + err, true); });
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initPanel);
+  } else {
+    initPanel();
+  }
+})();
 `
 
 func (sh *Storybook) buildStorybook() (err error) {
@@ -385,6 +599,10 @@ type Arg struct {
 	Value   any
 	Control any
 	Get     func(q url.Values) any
+	// encode converts a stored typed value back to the query-string form that
+	// Get parses. It is used when a saved preset is applied through the same
+	// query parameter path as address-bar parameters.
+	encode func(value any) string
 }
 
 func ObjectArg(name string, value any, valuePtr any) Arg {
@@ -399,6 +617,16 @@ func ObjectArg(name string, value any, valuePtr any) Arg {
 			}
 			return reflect.Indirect(reflect.ValueOf(valuePtr)).Interface()
 		},
+		encode: func(value any) string {
+			if text, ok := value.(string); ok {
+				return text
+			}
+			data, err := json.Marshal(value)
+			if err != nil {
+				return fmt.Sprint(value)
+			}
+			return string(data)
+		},
 	}
 }
 
@@ -410,6 +638,12 @@ func TextArg(name, value string) Arg {
 		Get: func(q url.Values) any {
 			return q.Get(name)
 		},
+		encode: func(value any) string {
+			if text, ok := value.(string); ok {
+				return text
+			}
+			return fmt.Sprint(value)
+		},
 	}
 }
 
@@ -420,6 +654,16 @@ func BooleanArg(name string, value bool) Arg {
 		Control: "boolean",
 		Get: func(q url.Values) any {
 			return q.Get(name) == "true"
+		},
+		encode: func(value any) string {
+			switch v := value.(type) {
+			case bool:
+				return strconv.FormatBool(v)
+			case string:
+				return v
+			default:
+				return fmt.Sprint(v)
+			}
 		},
 	}
 }
@@ -450,6 +694,22 @@ func IntArg(name string, value int, conf IntArgConf) Arg {
 			}
 			return int(i64)
 		},
+		encode: func(value any) string {
+			switch v := value.(type) {
+			case int:
+				return strconv.Itoa(v)
+			case int64:
+				return strconv.FormatInt(v, 10)
+			case float64:
+				return strconv.FormatInt(int64(v), 10)
+			case json.Number:
+				return v.String()
+			case string:
+				return v
+			default:
+				return fmt.Sprint(v)
+			}
+		},
 	}
 	return arg
 }
@@ -467,6 +727,24 @@ func FloatArg(name string, value float64, min, max, step float64) Arg {
 		Get: func(q url.Values) any {
 			i, _ := strconv.ParseFloat(q.Get(name), 64)
 			return i
+		},
+		encode: func(value any) string {
+			switch v := value.(type) {
+			case float64:
+				return strconv.FormatFloat(v, 'g', -1, 64)
+			case float32:
+				return strconv.FormatFloat(float64(v), 'g', -1, 32)
+			case int:
+				return strconv.Itoa(v)
+			case int64:
+				return strconv.FormatInt(v, 10)
+			case json.Number:
+				return v.String()
+			case string:
+				return v
+			default:
+				return fmt.Sprint(v)
+			}
 		},
 	}
 }
