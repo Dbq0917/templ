@@ -1,0 +1,29 @@
+PAGEARCHIVE-LEGACY-V1
+[
+  {
+    "url": "https://news.example.com/articles/legacy-1",
+    "title": "早期底本文章一",
+    "html": "<!doctype html><html lang='zh-CN'><head><title>早期底本文章一</title></head><body><article data-id='legacy-1'><h1>早期底本文章一</h1><p>这是早期单个档里的第一篇完整页面。</p></article></body></html>",
+    "saved_at": "2025-03-01T08:00:00Z",
+    "machine": "old-web-1"
+  },
+  {
+    "url": "https://news.example.com/articles/legacy-2",
+    "name": "早期底本文章二（别名标题）",
+    "content": "<!doctype html><html><body><article data-id='legacy-2'><h1>早期底本文章二</h1><p>使用 content 字段的旧记录。</p></article></body></html>",
+    "savedAt": "2025-03-02 09:30:00",
+    "instance_id": "old-web-2"
+  },
+  {
+    "url": "https://news.example.com/articles/legacy-3?utm_source=old",
+    "title": "带查询串的旧文章",
+    "html": "<!doctype html><html><body><article data-id='legacy-3'><p>查询串也是地址的一部分。</p></article></body></html>",
+    "time": "2025-03-03"
+  },
+  {
+    "url": "https://news.example.com/articles/legacy-4",
+    "title": "早期底本文章四",
+    "html": "<!doctype html><html><body><article data-id='legacy-4'><p>第四篇，用于验证批量导入与计数。</p></article></body></html>",
+    "saved_at": "2025-03-04T10:00:00+08:00"
+  }
+]
